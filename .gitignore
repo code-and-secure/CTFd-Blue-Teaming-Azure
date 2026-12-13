@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+credentials.csv
+crash.log
+secrets.auto.tfvars
+credentials.txt
+ctf-credentials.xlsx
+ctf-credentials.csv
