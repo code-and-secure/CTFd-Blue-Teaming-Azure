@@ -1,31 +1,30 @@
-# Script 10: quota report - which regions / VM sizes can still hold teams.
+# Script 10: Azure vCPU quota report (Excel, ready to share).
 #
 #   .\quota-report.ps1                               all regions -> quota-report.xlsx (needs Excel)
-#   .\quota-report.ps1 -Csv                          3 CSV files instead (no Excel needed)
-#   .\quota-report.ps1 -Region italynorth,uaenorth   only these regions (faster)
-#   .\quota-report.ps1 -Vcpus 2,4,8 -MaxRamGB 32     other size filter
+#   .\quota-report.ps1 -Csv                          CSV files instead (no Excel needed)
+#   .\quota-report.ps1 -Region italynorth,uaenorth   only these regions
+#   .\quota-report.ps1 -Vcpus 2,4,8 -MaxRamGB 32     other VM size filter (default 2/4 vCPU, 2-16 GiB)
+#   .\quota-report.ps1 -Detailed                     + technical tabs for planning teams
 #
-# Tabs / files:
-#   Regions   per region: Total Regional vCPUs (limit/used/free), public IPs (limit/used/free),
-#             number of usable sizes, and how many teams would fit
-#   Sizes     every VM size with 2 or 4 vCPUs and 2-16 GiB RAM that this subscription may use
-#             in that region: family, family quota free, Gen1/Gen2, how many of that VM fit
-#   Families  vCPU quota per VM family per region (limit/used/free)
+# Tabs:
+#   Summary     regions available / in use, total vCPU quota, used and free
+#   Regions     per region: vCPU quota, used, free, % used, in use yes/no
+#   VM sizes    per region: VM family, size, vCPUs, RAM (only families with quota in that region)
+# With -Detailed also:
+#   Planning    public IPs, Gen2 sizes and how many teams would still fit per region
+#   Families    vCPU quota per VM family per region (limit / used / free)
+#   Size detail every size with its family's free vCPUs, Gen1/Gen2 and how many fit
 #
-# Things this report CANNOT see (learned the hard way):
-#   - "region is not accepting new customers" (e.g. West Europe): only shows when creating
-#     something there. Test a region by creating an empty VNet before planning teams in it.
-#   - Quota requests that are still pending.
-#
-# Read-only: changes nothing in Azure. Needs: az login.
+# Read-only: changes nothing in Azure. Contains no subscription or tenant IDs. Needs: az login.
 
 param(
   [string[]]$Region,                 # default: all physical regions
-  [int[]]$Vcpus        = @(2, 4),    # sizes with exactly these vCPU counts
+  [int[]]$Vcpus        = @(2, 4),    # VM sizes with exactly these vCPU counts
   [double]$MinRamGB    = 2,
   [double]$MaxRamGB    = 16,
-  [int]$TeamVcpus      = 14,         # vCPUs one team needs (7 VMs x 2 vCPU), for "teams that fit"
-  [int]$TeamPublicIps  = 1,          # public IPs one team needs (1 = only Windows Server 1)
+  [switch]$Detailed,                 # add the technical planning tabs
+  [int]$TeamVcpus      = 14,         # -Detailed: vCPUs one team needs (7 VMs x 2 vCPU)
+  [int]$TeamPublicIps  = 1,          # -Detailed: public IPs one team needs
   [int]$Parallel       = 15,         # regions queried at the same time
   [string]$OutFile     = (Join-Path $PSScriptRoot 'quota-report.xlsx'),
   [switch]$Csv
@@ -34,7 +33,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $t0 = Get-Date
 
-# ---- Regions
+# ================================================================ Collect
 Write-Host "Reading regions..." -ForegroundColor Cyan
 $locs = az account list-locations --query "[?metadata.regionType=='Physical'].{n:name,d:displayName,g:metadata.geographyGroup}" -o json | Out-String | ConvertFrom-Json
 if ($LASTEXITCODE) { throw "az account list-locations failed (run az login)." }
@@ -42,115 +41,147 @@ if ($Region) { $locs = @($locs | Where-Object { $Region -contains $_.n }) }
 if (-not $locs) { throw "No regions matched." }
 $locName = @{}; $locGeo = @{}; foreach ($l in $locs) { $locName[$l.n] = $l.d; $locGeo[$l.n] = $l.g }
 
-# ---- Per region (several at a time): VM sizes, compute quotas, network quotas
 # (keep the spaces around || : without them Windows' az.cmd treats | as a pipe)
 $skuQuery = "[].{n:name, f:family, r:length(restrictions[?type=='Location']), c:capabilities[?name=='vCPUs' || name=='MemoryGB' || name=='HyperVGenerations']}"
-Write-Host "Reading sizes and quotas of $($locs.Count) regions, $Parallel at a time (~1-3 min)..." -ForegroundColor Cyan
+Write-Host "Reading VM sizes and quotas of $($locs.Count) regions, $Parallel at a time (~2-4 min)..." -ForegroundColor Cyan
 $job = {
-  param($r, $skuQuery)
+  param($r, $skuQuery, $withNet)
   $sku = az vm list-skus -l $r --all --resource-type virtualMachines --query $skuQuery -o json 2>$null | Out-String
   $vm  = az vm list-usage -l $r -o json 2>$null | Out-String
-  $net = az network list-usages -l $r -o json 2>$null | Out-String
+  $net = if ($withNet) { az network list-usages -l $r -o json 2>$null | Out-String } else { '' }
   [pscustomobject]@{ Region = $r; Sku = $sku; Vm = $vm; Net = $net }
 }
 $jobs = @()
 foreach ($l in $locs) {
   while (@($jobs | Where-Object State -eq 'Running').Count -ge $Parallel) { Start-Sleep -Milliseconds 300 }
-  $jobs += Start-Job -ScriptBlock $job -ArgumentList $l.n, $skuQuery
+  $jobs += Start-Job -ScriptBlock $job -ArgumentList $l.n, $skuQuery, [bool]$Detailed
 }
 $raw = $jobs | Wait-Job | Receive-Job
 $jobs | Remove-Job -Force
 
-$sizes = foreach ($q in $raw) {
-  if (-not "$($q.Sku)".Trim()) { continue }
-  foreach ($s in (($q.Sku | ConvertFrom-Json) | ForEach-Object { $_ })) {
-    if ($s.r -gt 0) { continue }                                # not allowed for this subscription in this region
-    $cap = @{}; foreach ($c in $s.c) { $cap[$c.name] = $c.value }
-    $cpu = [int]$cap['vCPUs']; $ram = [double]$cap['MemoryGB']
-    if ($Vcpus -notcontains $cpu -or $ram -lt $MinRamGB -or $ram -gt $MaxRamGB) { continue }
-    [pscustomobject]@{ Region = $q.Region; Size = $s.n; vCPUs = $cpu; RamGB = $ram; Family = "$($s.f)"; Gen = "$($cap['HyperVGenerations'])" }
-  }
-}
-$sizes = @($sizes)
-Write-Host ("  {0} usable sizes with {1} vCPUs and {2}-{3} GiB RAM" -f $sizes.Count, ($Vcpus -join '/'), $MinRamGB, $MaxRamGB)
+# (pipe through ForEach-Object so a JSON list always becomes separate items in PowerShell 5.1)
+function ConvertFrom-JsonList([string]$text) { if ("$text".Trim()) { @(($text | ConvertFrom-Json) | ForEach-Object { $_ }) } else { @() } }
 
-$regionRows = @(); $familyRows = @(); $famFree = @{}
+$regions  = @()     # one object per region with quota data
+$families = @()     # one object per family with quota > 0
+$sizes    = @()     # one object per allowed VM size matching the filter
 foreach ($q in ($raw | Sort-Object Region)) {
-  $r = $q.Region
-  # (pipe through ForEach-Object so a JSON list always becomes separate items in PowerShell 5.1)
-  $vm  = if ($q.Vm.Trim())  { @(($q.Vm  | ConvertFrom-Json) | ForEach-Object { $_ }) } else { @() }
-  $net = if ($q.Net.Trim()) { @(($q.Net | ConvertFrom-Json) | ForEach-Object { $_ }) } else { @() }
-  if (-not $vm) { Write-Host "  $r : no quota data (region not enabled for this subscription?)" -ForegroundColor DarkGray; continue }
+  $r  = $q.Region
+  $vm = ConvertFrom-JsonList $q.Vm
+  if (-not $vm) { Write-Host "  $r : no quota data (region not enabled for this subscription), skipped" -ForegroundColor DarkGray; continue }
 
-  $cores = $vm  | Where-Object { $_.name.value -eq 'cores' } | Select-Object -First 1
+  $cores = $vm | Where-Object { $_.name.value -eq 'cores' } | Select-Object -First 1
+  $net   = ConvertFrom-JsonList $q.Net
   $pip   = $net | Where-Object { $_.name.value -eq 'PublicIPAddresses' } | Select-Object -First 1
-  $coreFree = [int]$cores.limit - [int]$cores.currentValue
-  $pipFree  = if ($pip) { [int]$pip.limit - [int]$pip.currentValue } else { $null }
+  $regions += [pscustomobject]@{
+    Code = $r; Name = $locName[$r]; Geo = $locGeo[$r]
+    Limit = [int]$cores.limit; Used = [int]$cores.currentValue
+    PipLimit = if ($pip) { [int]$pip.limit } else { $null }; PipUsed = if ($pip) { [int]$pip.currentValue } else { $null }
+  }
 
+  $famQuota = @{}
   foreach ($u in $vm) {
     $n = "$($u.name.value)"
     if ($n -notmatch 'Family$' -or [int]$u.limit -le 0) { continue }
-    $free = [int]$u.limit - [int]$u.currentValue
-    $famFree["$r|$($n.ToLower())"] = $free
-    $familyRows += [pscustomobject][ordered]@{
-      'Region' = $locName[$r]; 'Region code' = $r; 'Family' = $u.localName
-      'Limit' = [int]$u.limit; 'Used' = [int]$u.currentValue; 'Free' = $free
-    }
+    $f = [pscustomobject]@{ Region = $r; Key = $n.ToLower(); Name = ($u.localName -replace ' vCPUs$', ''); Limit = [int]$u.limit; Used = [int]$u.currentValue }
+    $famQuota[$f.Key] = $f
+    $families += $f
   }
 
-  $here = @($sizes | Where-Object Region -eq $r)
-  $gen2 = @($here | Where-Object { $_.Gen -match 'V2' })
-  $byVcpu = [Math]::Floor($coreFree / $TeamVcpus)
-  $byPip  = if ($null -ne $pipFree) { [Math]::Floor($pipFree / $TeamPublicIps) } else { $null }
-  $regionRows += [pscustomobject][ordered]@{
-    'Region'                 = $locName[$r]
-    'Region code'            = $r
-    'Geography'              = $locGeo[$r]
-    'Regional vCPU limit'    = [int]$cores.limit
-    'Regional vCPU used'     = [int]$cores.currentValue
-    'Regional vCPU free'     = $coreFree
-    'Public IP limit'        = if ($pip) { [int]$pip.limit } else { '' }
-    'Public IP used'         = if ($pip) { [int]$pip.currentValue } else { '' }
-    'Public IP free'         = if ($pip) { $pipFree } else { '' }
-    'Usable sizes'           = $here.Count
-    'Gen2 sizes'             = $gen2.Count
-    "Teams by vCPU ($TeamVcpus each)"    = $byVcpu
-    "Teams by public IP ($TeamPublicIps each)" = if ($null -ne $byPip) { $byPip } else { '' }
-    'Teams that fit (min)'   = if ($null -ne $byPip) { [Math]::Min($byVcpu, $byPip) } else { $byVcpu }
+  foreach ($s in (ConvertFrom-JsonList $q.Sku)) {
+    if ($s.r -gt 0) { continue }                                  # not allowed for this subscription here
+    $cap = @{}; foreach ($c in $s.c) { $cap[$c.name] = $c.value }
+    $cpu = [int]$cap['vCPUs']; $ram = [double]$cap['MemoryGB']
+    if ($Vcpus -notcontains $cpu -or $ram -lt $MinRamGB -or $ram -gt $MaxRamGB) { continue }
+    $fam = $famQuota["$($s.f)".ToLower()]
+    if (-not $fam) { continue }                                   # family has no quota in this region
+    $sizes += [pscustomobject]@{ Region = $r; Size = $s.n; vCPUs = $cpu; RamGB = $ram; Family = $fam; Gen = "$($cap['HyperVGenerations'])" }
   }
 }
+if (-not $regions) { throw "No quota data returned (run az login again)." }
 
-# Sizes with their family quota and how many VMs of that size fit (family free AND regional free)
-$regionFree = @{}; foreach ($x in $regionRows) { $regionFree[$x.'Region code'] = $x.'Regional vCPU free' }
-$sizeRows = foreach ($s in ($sizes | Sort-Object Region, vCPUs, RamGB, Size)) {
-  if (-not $regionFree.ContainsKey($s.Region)) { continue }
-  $ff = $famFree["$($s.Region)|$($s.Family.ToLower())"]
-  $ffv = if ($null -ne $ff) { $ff } else { 0 }
+# ================================================================ Tabs
+$inUse = @($regions | Where-Object { $_.Used -gt 0 })
+$sum   = { param($list, $prop) [int](($list | Measure-Object -Property $prop -Sum).Sum) }
+$totL  = & $sum $regions 'Limit'; $totU = & $sum $regions 'Used'
+$useL  = & $sum $inUse 'Limit';   $useU = & $sum $inUse 'Used'
+
+$summary = @(
+  [pscustomobject][ordered]@{ 'Item' = 'Report date';                          'Value' = (Get-Date -Format 'yyyy-MM-dd HH:mm') }
+  [pscustomobject][ordered]@{ 'Item' = 'Regions available';                    'Value' = $regions.Count }
+  [pscustomobject][ordered]@{ 'Item' = 'Regions in use';                       'Value' = $inUse.Count }
+  [pscustomobject][ordered]@{ 'Item' = 'Regions in use (names)';               'Value' = (($inUse | Sort-Object Name).Name -join ', ') }
+  [pscustomobject][ordered]@{ 'Item' = 'Total vCPU quota (all regions)';       'Value' = $totL }
+  [pscustomobject][ordered]@{ 'Item' = 'Total vCPU used';                      'Value' = $totU }
+  [pscustomobject][ordered]@{ 'Item' = 'Total vCPU free';                      'Value' = $totL - $totU }
+  [pscustomobject][ordered]@{ 'Item' = 'vCPU quota in regions in use';         'Value' = $useL }
+  [pscustomobject][ordered]@{ 'Item' = 'vCPU used in regions in use';          'Value' = $useU }
+  [pscustomobject][ordered]@{ 'Item' = 'vCPU free in regions in use';          'Value' = $useL - $useU }
+  [pscustomobject][ordered]@{ 'Item' = 'VM sizes listed';                      'Value' = ("{0} vCPUs, {1}-{2} GiB RAM" -f ($Vcpus -join ' or '), $MinRamGB, $MaxRamGB) }
+)
+
+$regionRows = @($regions | Sort-Object @{ e = { $_.Used -gt 0 }; Descending = $true }, @{ e = 'Used'; Descending = $true }, 'Name' | ForEach-Object {
   [pscustomobject][ordered]@{
-    'Region'           = $locName[$s.Region]
-    'Region code'      = $s.Region
-    'Size'             = $s.Size
-    'vCPUs'            = $s.vCPUs
-    'RAM GiB'          = $s.RamGB
-    'Family'           = $s.Family
-    'Family vCPU free' = $ffv
-    'Gen2 (needed for our images)' = if ($s.Gen -match 'V2') { 'yes' } else { 'NO (Gen1 only)' }
-    'VMs of this size that fit' = [Math]::Floor([Math]::Min($ffv, $regionFree[$s.Region]) / $s.vCPUs)
+    'Region'          = $_.Name
+    'Geography'       = $_.Geo
+    'In use'          = if ($_.Used -gt 0) { 'Yes' } else { 'No' }
+    'vCPU quota'      = $_.Limit
+    'vCPU used'       = $_.Used
+    'vCPU free'       = $_.Limit - $_.Used
+    '% used'          = if ($_.Limit -gt 0) { [Math]::Round(100 * $_.Used / $_.Limit) } else { 0 }
   }
+})
+$regionRows += [pscustomobject][ordered]@{ 'Region' = 'TOTAL'; 'Geography' = ''; 'In use' = "$($inUse.Count) of $($regions.Count)"
+  'vCPU quota' = $totL; 'vCPU used' = $totU; 'vCPU free' = $totL - $totU; '% used' = if ($totL) { [Math]::Round(100 * $totU / $totL) } else { 0 } }
+
+$sizeRows = @($sizes | Sort-Object { $locName[$_.Region] }, { $_.Family.Name }, vCPUs, RamGB, Size | ForEach-Object {
+  [pscustomobject][ordered]@{
+    'Region'    = $locName[$_.Region]
+    'VM family' = $_.Family.Name
+    'VM size'   = $_.Size -replace '^Standard_', ''
+    'vCPUs'     = $_.vCPUs
+    'RAM (GiB)' = $_.RamGB
+  }
+})
+
+$tabs = [ordered]@{ 'Summary' = $summary; 'Regions' = $regionRows; 'VM sizes' = $sizeRows }
+
+if ($Detailed) {
+  $tabs['Planning'] = @($regions | Sort-Object Name | ForEach-Object {
+    $r = $_; $free = $r.Limit - $r.Used
+    $pipFree = if ($null -ne $r.PipLimit) { $r.PipLimit - $r.PipUsed } else { $null }
+    $here = @($sizes | Where-Object Region -eq $r.Code)
+    $byCpu = [Math]::Floor($free / $TeamVcpus)
+    $byPip = if ($null -ne $pipFree) { [Math]::Floor($pipFree / $TeamPublicIps) } else { $byCpu }
+    [pscustomobject][ordered]@{
+      'Region' = $r.Name; 'Region code' = $r.Code; 'vCPU free' = $free
+      'Public IP limit' = $r.PipLimit; 'Public IP used' = $r.PipUsed; 'Public IP free' = $pipFree
+      'Gen2 sizes' = @($here | Where-Object { $_.Gen -match 'V2' }).Count
+      "Teams that fit ($TeamVcpus vCPU, $TeamPublicIps public IP each)" = [Math]::Min($byCpu, $byPip)
+    }
+  })
+  $tabs['Families'] = @($families | Sort-Object { $locName[$_.Region] }, Name | ForEach-Object {
+    [pscustomobject][ordered]@{ 'Region' = $locName[$_.Region]; 'VM family' = $_.Name; 'vCPU quota' = $_.Limit; 'vCPU used' = $_.Used; 'vCPU free' = $_.Limit - $_.Used }
+  })
+  $regFree = @{}; foreach ($r in $regions) { $regFree[$r.Code] = $r.Limit - $r.Used }
+  $tabs['Size detail'] = @($sizes | Sort-Object { $locName[$_.Region] }, vCPUs, RamGB, Size | ForEach-Object {
+    $ff = $_.Family.Limit - $_.Family.Used
+    [pscustomobject][ordered]@{
+      'Region' = $locName[$_.Region]; 'Region code' = $_.Region; 'VM size' = $_.Size; 'vCPUs' = $_.vCPUs; 'RAM (GiB)' = $_.RamGB
+      'VM family' = $_.Family.Name; 'Family vCPU free' = $ff
+      'Gen2 (needed for our images)' = if ($_.Gen -match 'V2') { 'yes' } else { 'NO (Gen1 only)' }
+      'VMs of this size that fit' = [Math]::Floor([Math]::Min($ff, $regFree[$_.Region]) / $_.vCPUs)
+    }
+  })
 }
-$sizeRows   = @($sizeRows)
-$regionRows = @($regionRows | Sort-Object { -$_.'Teams that fit (min)' }, 'Region')
-$familyRows = @($familyRows | Sort-Object 'Region', 'Family')
 
-Write-Host ("  {0} regions, {1} size rows, {2} family rows" -f $regionRows.Count, $sizeRows.Count, $familyRows.Count)
+Write-Host ("  {0} regions ({1} in use), total vCPU quota {2}, used {3}, {4} VM sizes" -f $regions.Count, $inUse.Count, $totL, $totU, $sizeRows.Count)
 
-# ---- Output
+# ================================================================ Output
 if ($Csv) {
   $base = [IO.Path]::Combine([IO.Path]::GetDirectoryName($OutFile), [IO.Path]::GetFileNameWithoutExtension($OutFile))
-  $regionRows | Export-Csv "$base-regions.csv"  -NoTypeInformation -Encoding UTF8
-  $sizeRows   | Export-Csv "$base-sizes.csv"    -NoTypeInformation -Encoding UTF8
-  $familyRows | Export-Csv "$base-families.csv" -NoTypeInformation -Encoding UTF8
-  Write-Host "Wrote $base-regions.csv, -sizes.csv, -families.csv  ($([int]((Get-Date) - $t0).TotalSeconds)s)" -ForegroundColor Green
+  foreach ($k in $tabs.Keys) { $tabs[$k] | Export-Csv ("{0}-{1}.csv" -f $base, ($k.ToLower() -replace ' ', '-')) -NoTypeInformation -Encoding UTF8 }
+  Write-Host "Wrote $(@($tabs.Keys).Count) CSV files: $base-*.csv  ($([int]((Get-Date) - $t0).TotalSeconds)s)" -ForegroundColor Green
   return
 }
 
@@ -160,52 +191,58 @@ $xl.Visible = $false; $xl.DisplayAlerts = $false; $xl.ScreenUpdating = $false
 $wb = $null
 try {
   $wb = $xl.Workbooks.Add()
-  while ($wb.Worksheets.Count -lt 3) { $wb.Worksheets.Add([Reflection.Missing]::Value, $wb.Worksheets.Item($wb.Worksheets.Count)) | Out-Null }
+  while ($wb.Worksheets.Count -lt @($tabs.Keys).Count) { $wb.Worksheets.Add([Reflection.Missing]::Value, $wb.Worksheets.Item($wb.Worksheets.Count)) | Out-Null }
 
-  function Write-Tab($ws, [string]$name, $rows) {
+  # Same look as 5-sheet: dark blue header with white bold text, grey grid, frozen header row
+  $C_DARK = 0x5E3A1F; $C_WHITE = 0xFFFFFF; $C_GRID = 0xBFBFBF; $C_BAND = 0xF7EBDD
+  function Write-Tab($ws, [string]$name, $rows, [bool]$filter) {
     $ws.Name = $name
+    $ws.Cells.Font.Name = 'Calibri'; $ws.Cells.Font.Size = 11
     if (-not $rows -or $rows.Count -eq 0) { $ws.Cells.Item(1, 1).Value2 = '(no data)'; return }
     $cols = @($rows[0].PSObject.Properties.Name)
     $data = New-Object 'object[,]' ($rows.Count + 1), $cols.Count
     for ($j = 0; $j -lt $cols.Count; $j++) { $data[0, $j] = $cols[$j] }
-    for ($i = 0; $i -lt $rows.Count; $i++) { for ($j = 0; $j -lt $cols.Count; $j++) { $data[($i + 1), $j] = $rows[$i].($cols[$j]) } }
+    # Excel's COM interface only takes plain values: unwrap PowerShell objects (numbers stay numbers)
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+      for ($j = 0; $j -lt $cols.Count; $j++) {
+        $v = $rows[$i].($cols[$j])
+        if ($null -ne $v) { $v = $v.PSObject.BaseObject }
+        $data[($i + 1), $j] = if ($null -eq $v) { $null }
+                              elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { [double]$v }
+                              else { [string]$v }
+      }
+    }
     $rng = $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($rows.Count + 1, $cols.Count))
     $rng.Value2 = $data
-    $rng.Borders.LineStyle = 1; $rng.Borders.Color = 0xBFBFBF
+    $rng.Borders.LineStyle = 1; $rng.Borders.Color = $C_GRID; $rng.VerticalAlignment = -4108
     $hdr = $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item(1, $cols.Count))
-    $hdr.Font.Bold = $true; $hdr.Font.Color = 0xFFFFFF; $hdr.Interior.Color = 0x5E3A1F; $hdr.WrapText = $true; $hdr.RowHeight = 32
-    $rng.AutoFilter() | Out-Null
+    $hdr.Font.Bold = $true; $hdr.Font.Color = $C_WHITE; $hdr.Interior.Color = $C_DARK; $hdr.RowHeight = 22
+    if ($filter) { $rng.AutoFilter() | Out-Null }
     $ws.Columns.AutoFit() | Out-Null
-    for ($j = 1; $j -le $cols.Count; $j++) { if ($ws.Columns.Item($j).ColumnWidth -gt 28) { $ws.Columns.Item($j).ColumnWidth = 28 } }
+    for ($j = 1; $j -le $cols.Count; $j++) { if ($ws.Columns.Item($j).ColumnWidth -gt 60) { $ws.Columns.Item($j).ColumnWidth = 60; $ws.Columns.Item($j).WrapText = $true } }
     $ws.Activate(); $win = $xl.ActiveWindow
-    $win.FreezePanes = $false; $win.SplitColumn = 0; $win.SplitRow = 1; $win.FreezePanes = $true
+    $win.FreezePanes = $false; $win.SplitColumn = 0; $win.SplitRow = 1; $win.FreezePanes = $true; $win.DisplayGridlines = $false
   }
 
-  Write-Tab $wb.Worksheets.Item(1) 'Regions'  $regionRows
-  Write-Tab $wb.Worksheets.Item(2) 'Sizes'    $sizeRows
-  Write-Tab $wb.Worksheets.Item(3) 'Families' $familyRows
+  $i = 1
+  foreach ($k in $tabs.Keys) { Write-Tab $wb.Worksheets.Item($i) $k @($tabs[$k]) ($k -ne 'Summary'); $i++ }
 
-  # Regions: green = room for teams, grey = no room
-  $ws = $wb.Worksheets.Item(1)
-  $fitCol = if ($regionRows.Count) { @($regionRows[0].PSObject.Properties.Name).IndexOf('Teams that fit (min)') + 1 } else { 0 }
-  for ($i = 0; $i -lt $regionRows.Count; $i++) {
-    $cell = $ws.Cells.Item($i + 2, $fitCol)
-    $cell.Interior.Color = if ($regionRows[$i].'Teams that fit (min)' -gt 0) { 0xCEEFC6 } else { 0xE0E0E0 }
-    $cell.Font.Bold = $true
-  }
-  # Sizes: red = Gen1 only (cannot boot our Gen2 images)
-  if ($sizeRows.Count) {
-    $ws2 = $wb.Worksheets.Item(2)
-    $genCol = @($sizeRows[0].PSObject.Properties.Name).IndexOf('Gen2 (needed for our images)') + 1
-    for ($i = 0; $i -lt $sizeRows.Count; $i++) {
-      if ($sizeRows[$i].'Gen2 (needed for our images)' -ne 'yes') { $ws2.Cells.Item($i + 2, $genCol).Font.Color = 0x0000C0 }
-    }
-  }
+  # Summary: bold labels, totals highlighted
+  $ws = $wb.Worksheets.Item('Summary')
+  $ws.Range("A2:A$($summary.Count + 1)").Font.Bold = $true
+  $ws.Range("B2:B$($summary.Count + 1)").HorizontalAlignment = -4131   # left
+  foreach ($r in 6..8) { $ws.Range("A${r}:B${r}").Interior.Color = $C_BAND }
 
-  $ws.Activate(); $ws.Range('A1').Select() | Out-Null
+  # Regions: in-use rows bold, TOTAL row dark
+  $ws = $wb.Worksheets.Item('Regions')
+  for ($r = 0; $r -lt $regionRows.Count - 1; $r++) { if ($regionRows[$r].'In use' -eq 'Yes') { $ws.Range("A$($r + 2):G$($r + 2)").Font.Bold = $true; $ws.Range("A$($r + 2):G$($r + 2)").Interior.Color = $C_BAND } }
+  $last = $regionRows.Count + 1
+  $tot = $ws.Range("A${last}:G${last}"); $tot.Font.Bold = $true; $tot.Font.Color = $C_WHITE; $tot.Interior.Color = $C_DARK
+
+  $ws = $wb.Worksheets.Item('Summary'); $ws.Activate(); $ws.Range('A1').Select() | Out-Null
   if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
   $wb.SaveAs($OutFile, 51)
-  Write-Host "Wrote $OutFile  ($($regionRows.Count) regions, $($sizeRows.Count) sizes, $([int]((Get-Date) - $t0).TotalSeconds)s)" -ForegroundColor Green
+  Write-Host "Wrote $OutFile  ($($regions.Count) regions, $($sizeRows.Count) VM sizes, $([int]((Get-Date) - $t0).TotalSeconds)s)" -ForegroundColor Green
 }
 finally {
   if ($wb) { $wb.Close($false) }
